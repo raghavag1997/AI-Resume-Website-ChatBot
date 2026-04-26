@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -28,9 +28,90 @@ export default function DigitalTwinPage() {
   ]);
   const [input, setInput] = useState("");
   const [pending, setPending] = useState(false);
+  const [autoSpeak, setAutoSpeak] = useState(true);
+  const [listening, setListening] = useState(false);
+  const [speechSupported, setSpeechSupported] = useState(false);
+  const [voiceSupported, setVoiceSupported] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const recognitionRef = useRef<
+    (SpeechRecognition & { lang: string }) | null
+  >(null);
 
   const canSend = input.trim().length > 0 && !pending;
+
+  useEffect(() => {
+    setSpeechSupported(typeof window !== "undefined" && "speechSynthesis" in window);
+    setVoiceSupported(
+      typeof window !== "undefined" &&
+        (("SpeechRecognition" in window) || ("webkitSpeechRecognition" in window)),
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!voiceSupported || recognitionRef.current) return;
+    const Ctor =
+      (window as unknown as { SpeechRecognition?: SpeechRecognitionConstructor })
+        .SpeechRecognition ??
+      (window as unknown as {
+        webkitSpeechRecognition?: SpeechRecognitionConstructor;
+      }).webkitSpeechRecognition;
+    if (!Ctor) return;
+
+    const rec = new Ctor();
+    rec.continuous = false;
+    rec.interimResults = true;
+    rec.lang = "en-IN";
+
+    rec.onresult = (event: SpeechRecognitionEvent) => {
+      let transcript = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        transcript += event.results[i]?.[0]?.transcript ?? "";
+      }
+      if (transcript) setInput(transcript);
+    };
+    rec.onerror = () => setListening(false);
+    rec.onend = () => setListening(false);
+
+    recognitionRef.current = rec;
+  }, [voiceSupported]);
+
+  function speak(text: string) {
+    if (!speechSupported) return;
+    const synth = window.speechSynthesis;
+    synth.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.rate = 1;
+    utter.pitch = 1;
+    utter.volume = 1;
+    utter.lang = "en-IN";
+    synth.speak(utter);
+  }
+
+  function stopSpeaking() {
+    if (!speechSupported) return;
+    window.speechSynthesis.cancel();
+  }
+
+  function toggleListening() {
+    if (!voiceSupported) return;
+    const rec = recognitionRef.current;
+    if (!rec) return;
+    if (listening) {
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+      setListening(false);
+      return;
+    }
+    setListening(true);
+    try {
+      rec.start();
+    } catch {
+      setListening(false);
+    }
+  }
 
   const payloadMessages = useMemo(
     () =>
@@ -45,6 +126,7 @@ export default function DigitalTwinPage() {
     const trimmed = text.trim();
     if (!trimmed || pending) return;
 
+    if (autoSpeak) stopSpeaking();
     abortRef.current?.abort();
     const ac = new AbortController();
     abortRef.current = ac;
@@ -89,7 +171,8 @@ export default function DigitalTwinPage() {
           ? data.content.trim()
           : "I don’t have enough information from the profile to answer that.";
 
-      setMessages((prev) => [...prev, { role: "assistant", content }]);
+      setMessages((prev) => [...prev, { role: "assistant" as const, content }]);
+      if (autoSpeak) speak(stripMarkdownForTts(content));
     } catch (e: unknown) {
       if ((e as { name?: string })?.name === "AbortError") return;
       setMessages((prev) => [
@@ -136,7 +219,7 @@ export default function DigitalTwinPage() {
         <div className="rounded-3xl border border-white/10 bg-white/5 backdrop-blur">
           <div className="flex flex-col gap-3 border-b border-white/10 p-5 md:flex-row md:items-center md:justify-between">
             <p className="text-sm font-semibold text-zinc-50">Chat</p>
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {SUGGESTED_QUESTIONS.map((q) => (
                 <button
                   key={q}
@@ -148,12 +231,33 @@ export default function DigitalTwinPage() {
                   {q}
                 </button>
               ))}
+              <div className="mx-1 hidden h-4 w-px bg-white/10 md:block" />
+              <button
+                type="button"
+                onClick={() => setAutoSpeak((v) => !v)}
+                disabled={!speechSupported}
+                className="rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs font-semibold text-zinc-200 hover:bg-white/10 disabled:opacity-50"
+                title={
+                  speechSupported
+                    ? "Automatically read assistant replies"
+                    : "Text-to-speech not supported in this browser"
+                }
+              >
+                {autoSpeak ? "Auto voice: On" : "Auto voice: Off"}
+              </button>
             </div>
           </div>
 
           <div className="max-h-[60vh] space-y-4 overflow-auto p-5">
             {messages.map((m, idx) => (
-              <MessageBubble key={idx} role={m.role} content={m.content} />
+              <MessageBubble
+                key={idx}
+                role={m.role}
+                content={m.content}
+                canSpeak={speechSupported && m.role === "assistant"}
+                onSpeak={() => speak(stripMarkdownForTts(m.content))}
+                onStop={stopSpeaking}
+              />
             ))}
             {pending ? (
               <div className="text-xs text-zinc-400">Thinking…</div>
@@ -168,12 +272,35 @@ export default function DigitalTwinPage() {
             }}
           >
             <div className="flex flex-col gap-3 md:flex-row">
-              <input
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                placeholder='Ask: "What’s your current role and focus?"'
-                className="h-11 w-full rounded-2xl border border-white/10 bg-zinc-950/40 px-4 text-sm text-zinc-50 placeholder:text-zinc-500 outline-none focus:border-white/20"
-              />
+              <div className="flex w-full items-center gap-2 rounded-2xl border border-white/10 bg-zinc-950/40 px-2.5">
+                <button
+                  type="button"
+                  onClick={toggleListening}
+                  disabled={!voiceSupported || pending}
+                  className={[
+                    "inline-flex h-9 items-center justify-center rounded-xl border px-3 text-xs font-semibold",
+                    listening
+                      ? "border-cyan-400/30 bg-cyan-400/15 text-cyan-200"
+                      : "border-white/10 bg-white/5 text-zinc-200 hover:bg-white/10",
+                    !voiceSupported || pending ? "opacity-50" : "",
+                  ].join(" ")}
+                  title={
+                    voiceSupported
+                      ? listening
+                        ? "Stop recording"
+                        : "Speak your question"
+                      : "Voice input not supported in this browser"
+                  }
+                >
+                  {listening ? "Listening…" : "Mic"}
+                </button>
+                <input
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  placeholder='Ask: "What’s your current role and focus?"'
+                  className="h-11 w-full bg-transparent px-2 text-sm text-zinc-50 placeholder:text-zinc-500 outline-none"
+                />
+              </div>
               <button
                 type="submit"
                 disabled={!canSend}
@@ -215,21 +342,28 @@ export default function DigitalTwinPage() {
 function MessageBubble({
   role,
   content,
+  canSpeak,
+  onSpeak,
+  onStop,
 }: {
   role: "user" | "assistant";
   content: string;
+  canSpeak?: boolean;
+  onSpeak?: () => void;
+  onStop?: () => void;
 }) {
   const isUser = role === "user";
   return (
     <div className={isUser ? "flex justify-end" : "flex justify-start"}>
-      <div
-        className={[
-          "max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-6",
-          isUser
-            ? "bg-gradient-to-r from-violet-500 to-cyan-400 text-zinc-950"
-            : "border border-white/10 bg-zinc-950/40 text-zinc-100",
-        ].join(" ")}
-      >
+      <div className="max-w-[85%]">
+        <div
+          className={[
+            "rounded-2xl px-4 py-3 text-sm leading-6",
+            isUser
+              ? "bg-gradient-to-r from-violet-500 to-cyan-400 text-zinc-950"
+              : "border border-white/10 bg-zinc-950/40 text-zinc-100",
+          ].join(" ")}
+        >
         {isUser ? (
           <p className="whitespace-pre-wrap font-medium">{content}</p>
         ) : (
@@ -285,8 +419,37 @@ function MessageBubble({
             </ReactMarkdown>
           </div>
         )}
+        </div>
+        {canSpeak ? (
+          <div className="mt-2 flex items-center gap-2 text-xs">
+            <button
+              type="button"
+              onClick={onSpeak}
+              className="rounded-full border border-white/10 bg-white/5 px-3 py-1 font-semibold text-zinc-200 hover:bg-white/10"
+            >
+              Play audio
+            </button>
+            <button
+              type="button"
+              onClick={onStop}
+              className="rounded-full border border-white/10 bg-white/5 px-3 py-1 font-semibold text-zinc-200 hover:bg-white/10"
+            >
+              Stop
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   );
+}
+
+function stripMarkdownForTts(md: string) {
+  return md
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[*_~>#-]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
 }
 
